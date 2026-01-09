@@ -1,0 +1,306 @@
+#include <ESP8266WiFi.h>
+#include <WiFiClientSecureBearSSL.h>
+#include <PubSubClient.h>
+#include <time.h>
+#include <ArduinoJson.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// ===== WiFi 配置 =====
+const char* WIFI_SSID = "ChinaNet-25FD";
+const char* WIFI_PASS = "llf13682554556";
+
+// ===== MQTT 配置 =====
+const char* MQTT_HOST = "sbef0181.ala.cn-hangzhou.emqxsl.cn";
+const uint16_t MQTT_PORT = 8883;
+const char* MQTT_USER = "time";
+const char* MQTT_PASS_MQTT = "123456";
+
+// 状态主题
+const char* AVAIL_TOPIC = "pond1/node/esp8266_1/availability";
+
+// 引脚映射
+struct PinDef {
+  const char* name;
+  uint8_t gpio;
+  const char* subTopic;
+  const char* pubTopic;
+};
+
+PinDef pins[] = {
+  { "D1", D1, "pond1/D1/cmd", "pond1/D1/status" },
+  { "D2", D2, "pond1/D2/cmd", "pond1/D2/status" },
+  { "D6", D6, "pond1/D6/cmd", "pond1/D6/status" },
+  { "D7", D7, "pond1/D7/cmd", "pond1/D7/status" },
+};
+
+const int PIN_COUNT = sizeof(pins) / sizeof(pins[0]);
+
+// 循环任务
+struct CycleTask {
+  PinDef pin;
+  bool action;
+  time_t nextStartTime;
+  time_t nextStopTime;
+  uint32_t onceDuration;      // 秒
+  uint32_t intervalDuration;  // 秒
+  int repeatCount;
+  int executedCount;
+  bool running;
+  bool active;
+};
+
+// ===== 滤波参数（可选） =====
+#define DISTANCE_FILTER_SIZE 5
+long distanceBuffer[DISTANCE_FILTER_SIZE] = {0};
+int bufferIndex = 0;
+
+CycleTask cycleTasks[PIN_COUNT];
+
+// 温度传感器主题
+const char* TEMP_TOPIC = "pond1/sensor/temperature";
+#define TEMP_PIN D5   // GPIO14，安全引脚
+
+OneWire oneWire(TEMP_PIN);
+DallasTemperature tempSensor(&oneWire);
+
+unsigned long lastTempReport = 0;
+const unsigned long TEMP_INTERVAL = 5000; // 5秒
+
+
+
+// ===== 根证书 =====
+static const char rootCACert[] PROGMEM = R"PEM(
+-----BEGIN CERTIFICATE-----
+MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh
+MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH
+MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT
+MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j
+b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI
+2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx
+1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ
+q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz
+tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ
+vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP
+BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV
+5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY
+1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4
+NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG
+Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91
+8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe
+pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl
+MrY=
+-----END CERTIFICATE-----
+)PEM";
+
+
+BearSSL::WiFiClientSecure tlsClient;
+PubSubClient mqtt(tlsClient);
+
+// ===== 工具函数 =====
+void setPin(PinDef pin, bool level) {
+  digitalWrite(pin.gpio, level ? HIGH : LOW);
+  mqtt.publish(pin.pubTopic, level ? "on" : "off", true);
+  Serial.printf("[GPIO] %s -> %s\n", pin.name, level ? "on" : "off");
+}
+
+// 解析时间字符串 "YYYY-MM-DD HH:MM:SS"
+time_t parseTimeString(const char* str) {
+  struct tm t;
+  if (sscanf(str, "%d-%d-%d %d:%d:%d",
+             &t.tm_year, &t.tm_mon, &t.tm_mday,
+             &t.tm_hour, &t.tm_min, &t.tm_sec)
+      != 6) return 0;
+  t.tm_year -= 1900;
+  t.tm_mon -= 1;
+  t.tm_isdst = 0;
+  return mktime(&t);
+}
+
+// MQTT 消息回调
+void onMsg(char* topic, byte* payload, unsigned int len) {
+  String cmd;
+  for (unsigned int i = 0; i < len; i++) cmd += (char)payload[i];
+  cmd.trim();
+
+  for (int i = 0; i < PIN_COUNT; i++) {
+    if (strcmp(topic, pins[i].subTopic) == 0) {
+      // 简单命令
+      if (cmd.equalsIgnoreCase("on")) {
+        setPin(pins[i], true);
+        return;
+      }
+      if (cmd.equalsIgnoreCase("off")) {
+        setPin(pins[i], false);
+        return;
+      }
+
+      // JSON
+      DynamicJsonDocument doc(512);
+      DeserializationError error = deserializeJson(doc, cmd);
+      if (error) {
+        Serial.printf("[WARN] invalid payload: %s\n", cmd.c_str());
+        return;
+      }
+
+      const char* action = doc["action"] | "";
+      const char* mode = doc["mode"] | "basic";
+      int onceDuration = doc["onceDuration"].as<int>() | 0;
+      int intervalDuration = doc["intervalDuration"].as<int>() | 0;
+      int repeatCount = doc["repeatCount"].as<int>() | 0;
+      const char* startingTime = doc["startingTime"] | "";
+
+      if (strcmp(mode, "basic") == 0) {
+        if (strcmp(action, "on") == 0) setPin(pins[i], true);
+        else if (strcmp(action, "off") == 0) setPin(pins[i], false);
+      } else if (strcmp(mode, "cycle") == 0) {
+        cycleTasks[i].active = false;
+        time_t now = time(nullptr);
+        time_t startTime = startingTime[0] ? parseTimeString(startingTime) : now;
+
+        cycleTasks[i].pin = pins[i];
+        cycleTasks[i].action = strcmp(action, "on") == 0;
+        cycleTasks[i].nextStartTime = startTime;
+        cycleTasks[i].nextStopTime = 0;
+        cycleTasks[i].onceDuration = onceDuration > 0 ? onceDuration : 1;
+        cycleTasks[i].intervalDuration = intervalDuration >= 0 ? intervalDuration : 0;
+        cycleTasks[i].repeatCount = repeatCount;
+        cycleTasks[i].executedCount = 0;
+        cycleTasks[i].running = false;
+        cycleTasks[i].active = true;
+
+        Serial.printf("[CYCLE] Scheduled pin %s action=%s start=%s once=%d interval=%d repeat=%d\n",
+                      pins[i].name, action, ctime(&startTime), onceDuration, intervalDuration, repeatCount);
+      }
+      return;
+    }
+  }
+
+  Serial.printf("[MQTT] Unknown topic: %s\n", topic);
+}
+
+// ===== WiFi/MQTT =====
+void connectWifi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.printf("\n[WIFI] IP=%s\n", WiFi.localIP().toString().c_str());
+}
+
+bool syncTime(uint32_t timeoutMs = 15000) {
+  configTime(8 * 3600, 0, "ntp.aliyun.com", "pool.ntp.org", "time.google.com");
+  time_t now = time(nullptr);
+  uint32_t t0 = millis();
+  while (now < 1609459200UL) {
+    delay(500);
+    if (millis() - t0 > timeoutMs) {
+      Serial.println("[TIME] NTP timeout");
+      return false;
+    }
+    now = time(nullptr);
+  }
+  tlsClient.setX509Time(now);
+  Serial.printf("[TIME] %s", ctime(&now));
+  return true;
+}
+
+void connectMqtt() {
+  while (!mqtt.connected()) {
+    String cid = String("esp8266-") + String(ESP.getChipId(), HEX);
+    auto ca = new BearSSL::X509List(rootCACert);
+    tlsClient.setTrustAnchors(ca);
+    mqtt.setServer(MQTT_HOST, MQTT_PORT);
+    mqtt.setCallback(onMsg);
+
+    bool ok = mqtt.connect(cid.c_str(), MQTT_USER, MQTT_PASS_MQTT, AVAIL_TOPIC, 0, true, "offline");
+    Serial.printf("[MQTT] Connect=%s state=%d\n", ok ? "OK" : "FAIL", mqtt.state());
+    if (ok) {
+      mqtt.publish(AVAIL_TOPIC, "online", true);
+      for (int i = 0; i < PIN_COUNT; i++) {
+        mqtt.subscribe(pins[i].subTopic);
+        bool level = digitalRead(pins[i].gpio);
+        mqtt.publish(pins[i].pubTopic, level ? "on" : "off", true);
+      }
+    } else {
+      delay(2000);
+    }
+  }
+}
+
+// ===== 主流程 =====
+void setup() {
+  Serial.begin(115200);
+  for (int i = 0; i < PIN_COUNT; i++) {
+    pinMode(pins[i].gpio, OUTPUT);
+    digitalWrite(pins[i].gpio, LOW);
+  }
+
+  tempSensor.begin();   // ⭐ 新增
+
+  connectWifi();
+  syncTime();
+  connectMqtt();
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) connectWifi();
+  if (!mqtt.connected()) connectMqtt();
+  mqtt.loop();
+
+  time_t now = time(nullptr);
+
+  for (int i = 0; i < PIN_COUNT; i++) {
+    CycleTask& task = cycleTasks[i];
+    if (!task.active) continue;
+
+    Serial.printf("-> now=%lu, onceDuration=%lu, nextStopTime=%lu\n", now, task.onceDuration, task.nextStopTime);
+    // 启动任务
+    if (!task.running && now >= task.nextStartTime) {
+      setPin(task.pin, task.action);
+      task.running = true;
+      task.nextStopTime = now + task.onceDuration;
+    }
+    Serial.printf("=> %d\n", now >= task.nextStopTime);
+    // 停止任务
+    if (task.running && now >= task.nextStopTime) {
+      setPin(task.pin, !task.action);
+      task.running = false;
+      task.executedCount++;
+
+      // 循环完成
+      if (task.repeatCount != 0 && task.executedCount >= task.repeatCount) {
+        task.active = false;
+        Serial.printf("[CYCLE] pin %s task completed\n", task.pin.name);
+      } else {
+        task.nextStartTime = now + task.intervalDuration;
+      }
+    }
+  }
+
+  // ===== 温度采集与上报 =====
+  if (millis() - lastTempReport > TEMP_INTERVAL) {
+  lastTempReport = millis();
+  tempSensor.requestTemperatures();
+  float temp = tempSensor.getTempCByIndex(0);
+
+  if (temp > -40 && temp < 100) {
+    char payload[64];
+    snprintf(payload, sizeof(payload),
+             "{\"value\":%.2f,\"unit\":\"C\"}", temp);
+
+    mqtt.publish(TEMP_TOPIC, payload, true);
+    Serial.printf("[TEMP] %.2f °C\n", temp);
+  } else {
+    Serial.println("[TEMP] read error");
+  }
+}
+
+  delay(50); // 小延时，避免占用 CPU
+  delay(200);  // 测距频率，可根据需要调整
+}
