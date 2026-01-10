@@ -28,10 +28,11 @@ struct PinDef {
 };
 
 PinDef pins[] = {
-  { "D1", D1, "pond1/D1/cmd", "pond1/D1/status" },
-  { "D2", D2, "pond1/D2/cmd", "pond1/D2/status" },
-  { "D6", D6, "pond1/D6/cmd", "pond1/D6/status" },
-  { "D7", D7, "pond1/D7/cmd", "pond1/D7/status" },
+  // { "D1", D1, "pond1/D1/cmd", "pond1/D1/status" },
+  { "water_valve", D2, "pond1/water_valve/cmd", "pond1/water_valve/status" },
+  { "filter_motor", D6, "pond1/filter_motor/cmd", "pond1/filter_motor/status" },
+  { "filter_valve", D7, "pond1/filter_valve/cmd", "pond1/filter_valve/status" },
+  { "oxygen_pump", D8, "pond1/oxygen_pump/cmd", "pond1/oxygen_pump/status" },
 };
 
 const int PIN_COUNT = sizeof(pins) / sizeof(pins[0]);
@@ -52,21 +53,26 @@ struct CycleTask {
 
 // ===== 滤波参数（可选） =====
 #define DISTANCE_FILTER_SIZE 5
-long distanceBuffer[DISTANCE_FILTER_SIZE] = {0};
+long distanceBuffer[DISTANCE_FILTER_SIZE] = { 0 };
 int bufferIndex = 0;
-
 CycleTask cycleTasks[PIN_COUNT];
 
 // 温度传感器主题
 const char* TEMP_TOPIC = "pond1/sensor/temperature";
-#define TEMP_PIN D5   // GPIO14，安全引脚
+#define TEMP_PIN D5  // GPIO14，安全引脚
 
 OneWire oneWire(TEMP_PIN);
 DallasTemperature tempSensor(&oneWire);
 
 unsigned long lastTempReport = 0;
-const unsigned long TEMP_INTERVAL = 5000; // 5秒
+const unsigned long TEMP_INTERVAL = 5000;  // 5秒
 
+// ===== 超声波传感器配置 =====
+#define TRIG_PIN D3  // GPIO0Trig   ->  D3 (GPIO0)
+#define ECHO_PIN D4  // GPIO2Echo   ->  D4 (GPIO2)
+const char* WATER_LEVEL_TOPIC = "pond1/sensor/water_level";
+unsigned long lastDistanceReport = 0;
+const unsigned long DISTANCE_INTERVAL = 2000;  // 2秒测量一次
 
 
 // ===== 根证书 =====
@@ -130,10 +136,32 @@ void onMsg(char* topic, byte* payload, unsigned int len) {
       // 简单命令
       if (cmd.equalsIgnoreCase("on")) {
         setPin(pins[i], true);
+        Serial.printf("[DEBUG] Basic mode ON for pin: %s\n", pins[i].name);
+        // 如果是filter_valve开启，同时启动filter_motor
+        if (strcmp(pins[i].name, "filter_valve") == 0) {
+          // 找到filter_motor的索引
+          for (int j = 0; j < PIN_COUNT; j++) {
+            if (strcmp(pins[j].name, "filter_motor") == 0) {
+              setPin(pins[j], true);
+              break;
+            }
+          }
+        }
+
         return;
       }
       if (cmd.equalsIgnoreCase("off")) {
         setPin(pins[i], false);
+        // 如果是filter_valve关闭，同时关闭filter_motor
+        if (strcmp(pins[i].name, "filter_valve") == 0) {
+          // 找到filter_motor的索引
+          for (int j = 0; j < PIN_COUNT; j++) {
+            if (strcmp(pins[j].name, "filter_motor") == 0) {
+              setPin(pins[j], false);
+              break;
+            }
+          }
+        }
         return;
       }
 
@@ -233,6 +261,49 @@ void connectMqtt() {
   }
 }
 
+// 超声波测距函数
+long measureDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+  if (duration == 0) {
+    Serial.println("[DISTANCE] Timeout - no echo received");
+    return -1;
+  }
+
+  long distance = duration * 0.034 / 2;
+  Serial.printf("[DISTANCE] Raw: %ld cm, Duration: %ld us\n", distance, duration);
+  return distance;
+}
+
+// 滤波函数
+long getFilteredDistance() {
+  long rawDistance = measureDistance();
+  if (rawDistance < 0) return -1;
+
+  distanceBuffer[bufferIndex] = rawDistance;
+  bufferIndex = (bufferIndex + 1) % DISTANCE_FILTER_SIZE;
+
+  long sum = 0;
+  int validCount = 0;
+  for (int i = 0; i < DISTANCE_FILTER_SIZE; i++) {
+    if (distanceBuffer[i] > 0) {
+      sum += distanceBuffer[i];
+      validCount++;
+    }
+  }
+
+  if (validCount == 0) return -1;
+
+  long filtered = sum / validCount;
+  Serial.printf("[DISTANCE] Filtered: %ld cm (from %d samples)\n", filtered, validCount);
+  return filtered;
+}
+
 // ===== 主流程 =====
 void setup() {
   Serial.begin(115200);
@@ -241,11 +312,15 @@ void setup() {
     digitalWrite(pins[i].gpio, LOW);
   }
 
-  tempSensor.begin();   // ⭐ 新增
+  tempSensor.begin();  // ⭐ 新增
 
   connectWifi();
   syncTime();
   connectMqtt();
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  Serial.println("[SETUP] HC-SR04 pins initialized");
 }
 
 void loop() {
@@ -285,22 +360,38 @@ void loop() {
 
   // ===== 温度采集与上报 =====
   if (millis() - lastTempReport > TEMP_INTERVAL) {
-  lastTempReport = millis();
-  tempSensor.requestTemperatures();
-  float temp = tempSensor.getTempCByIndex(0);
+    lastTempReport = millis();
+    tempSensor.requestTemperatures();
+    float temp = tempSensor.getTempCByIndex(0);
 
-  if (temp > -40 && temp < 100) {
-    char payload[64];
-    snprintf(payload, sizeof(payload),
-             "{\"value\":%.2f,\"unit\":\"C\"}", temp);
+    if (temp > -40 && temp < 100) {
+      char payload[64];
+      snprintf(payload, sizeof(payload),
+               "{\"value\":%.2f,\"unit\":\"C\"}", temp);
 
-    mqtt.publish(TEMP_TOPIC, payload, true);
-    Serial.printf("[TEMP] %.2f °C\n", temp);
-  } else {
-    Serial.println("[TEMP] read error");
+      mqtt.publish(TEMP_TOPIC, payload, true);
+      Serial.printf("[TEMP] %.2f °C\n", temp);
+    } else {
+      Serial.println("[TEMP] read error");
+    }
   }
-}
 
-  delay(50); // 小延时，避免占用 CPU
+  // ===== 水位测量与上报 =====
+  if (millis() - lastDistanceReport > DISTANCE_INTERVAL) {
+    lastDistanceReport = millis();
+
+    long distance = getFilteredDistance();
+    if (distance > 0 && distance < 400) {
+      char payload[16];
+      snprintf(payload, sizeof(payload), "%ld", distance);
+
+      bool published = mqtt.publish(WATER_LEVEL_TOPIC, payload, true);
+      Serial.printf("[WATER_LEVEL] Published: %s (success: %s)\n",
+                    payload, published ? "true" : "false");
+    } else {
+      Serial.printf("[WATER_LEVEL] Invalid reading: %ld cm\n", distance);
+    }
+  }
+  delay(50);   // 小延时，避免占用 CPU
   delay(200);  // 测距频率，可根据需要调整
 }
